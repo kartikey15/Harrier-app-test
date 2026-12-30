@@ -13,7 +13,12 @@ class ArrivalListenerService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
-        appendLog("system", false, "Notification listener connected")
+        logEvent(this, "system", false, "Notification listener connected")
+    }
+
+    override fun onListenerDisconnected() {
+        logEvent(this, "system", false, "Notification listener disconnected")
+        super.onListenerDisconnected()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
@@ -38,14 +43,22 @@ class ArrivalListenerService : NotificationListenerService() {
             .filter { it.isNotBlank() }
             .joinToString(" | ")
 
-        if (rawCombined.isBlank()) return
-
-        val combined = rawCombined.lowercase()
         val channel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             sbn.notification.channelId.orEmpty()
         } else {
             ""
         }
+
+        val metaPrefix = "id=${sbn.id} ong=${sbn.isOngoing}"
+        if (rawCombined.isBlank()) {
+            logEvent(this, channel, false, "POST ($metaPrefix) <empty text>")
+            return
+        }
+
+        val combined = rawCombined.lowercase()
+
+        val isWelcomeDestination = WELCOME_REGEX.containsMatchIn(combined) &&
+            !combined.contains("welcome to google maps")
 
         val arrived = ARRIVED_REGEX.containsMatchIn(combined) ||
             combined.contains("you have arrived") ||
@@ -53,69 +66,98 @@ class ArrivalListenerService : NotificationListenerService() {
             combined.contains("destination is on") ||
             combined.contains("destination is ahead") ||
             combined.contains("destination reached") ||
-            combined.contains("reached your destination")
+            combined.contains("reached your destination") ||
+            combined.contains("save parking") ||
+            isWelcomeDestination
 
-        Log.d(TAG, "ch=$channel arrived=$arrived | $rawCombined")
-        appendLog(channel, arrived, rawCombined)
+        Log.d(TAG, "POST ch=$channel arrived=$arrived $metaPrefix | $rawCombined")
+        logEvent(this, channel, arrived, "POST ($metaPrefix) | $rawCombined")
 
         if (arrived) {
             val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val lastPlayedMs = prefs.getLong(KEY_LAST_PLAYED_MS, 0L)
             val now = System.currentTimeMillis()
-            if (now - lastPlayedMs > COOLDOWN_MS) {
+            val elapsed = now - lastPlayedMs
+            if (elapsed > COOLDOWN_MS) {
                 prefs.edit().putLong(KEY_LAST_PLAYED_MS, now).apply()
+                logEvent(this, "trigger", true, "Matched arrival -> calling triggerArrival()")
                 HarrierSoundService.triggerArrival(this)
+            } else {
+                logEvent(this, "trigger", false, "Skipped by cooldown (${elapsed / 1000}s / ${COOLDOWN_MS / 1000}s)")
             }
         }
     }
 
-    private fun appendLog(channel: String, arrived: Boolean, text: String) {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val arr = try {
-            JSONArray(prefs.getString(KEY_LOG_ENTRIES, "[]") ?: "[]")
-        } catch (_: Exception) {
-            JSONArray()
-        }
-
-        if (arr.length() > 0) {
-            val prev = arr.optJSONObject(arr.length() - 1)
-            if (prev != null &&
-                prev.optString("text") == text.take(240) &&
-                prev.optBoolean("arrived") == arrived
-            ) {
-                return
-            }
-        }
-
-        arr.put(
-            JSONObject()
-                .put("ts", System.currentTimeMillis())
-                .put("ch", channel)
-                .put("arrived", arrived)
-                .put("text", text.take(240))
-        )
-
-        val trimmed = if (arr.length() > MAX_LOG_ENTRIES) {
-            JSONArray().apply {
-                for (i in arr.length() - MAX_LOG_ENTRIES until arr.length()) {
-                    put(arr.get(i))
-                }
-            }
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        if (sbn.packageName != MAPS_PACKAGE) return
+        val channel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            sbn.notification.channelId.orEmpty()
         } else {
-            arr
+            ""
         }
-
-        prefs.edit().putString(KEY_LOG_ENTRIES, trimmed.toString()).apply()
+        val title = sbn.notification.extras
+            ?.getCharSequence(Notification.EXTRA_TITLE)
+            ?.toString()
+            .orEmpty()
+        val detail = if (title.isNotBlank()) " | $title" else ""
+        logEvent(this, channel, false, "REMOVED (id=${sbn.id} ong=${sbn.isOngoing})$detail")
     }
 
     companion object {
         private const val TAG = "HarrierArrival"
         private const val MAPS_PACKAGE = "com.google.android.apps.maps"
-        private const val COOLDOWN_MS = 120_000L
-        private const val MAX_LOG_ENTRIES = 20
+        private const val COOLDOWN_MS = 60_000L
+        private const val MAX_LOG_ENTRIES = 40
+        private val LOG_LOCK = Any()
+
         const val PREFS_NAME = "harrier_soundboard_logs"
         const val KEY_LAST_PLAYED_MS = "last_played_ms"
         const val KEY_LOG_ENTRIES = "maps_log_entries"
+
         private val ARRIVED_REGEX = Regex("\\barrived\\b")
+        private val WELCOME_REGEX = Regex("\\bwelcome to\\b")
+
+        fun logEvent(context: Context, channel: String, arrived: Boolean, text: String) {
+            synchronized(LOG_LOCK) {
+                val appContext = context.applicationContext
+                val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val arr = try {
+                    JSONArray(prefs.getString(KEY_LOG_ENTRIES, "[]") ?: "[]")
+                } catch (_: Exception) {
+                    JSONArray()
+                }
+
+                val clipped = text.take(260)
+                if (arr.length() > 0) {
+                    val prev = arr.optJSONObject(arr.length() - 1)
+                    if (prev != null &&
+                        prev.optString("text") == clipped &&
+                        prev.optBoolean("arrived") == arrived
+                    ) {
+                        return
+                    }
+                }
+
+                arr.put(
+                    JSONObject()
+                        .put("ts", System.currentTimeMillis())
+                        .put("ch", channel)
+                        .put("arrived", arrived)
+                        .put("text", clipped)
+                )
+
+                val trimmed = if (arr.length() > MAX_LOG_ENTRIES) {
+                    JSONArray().apply {
+                        for (i in arr.length() - MAX_LOG_ENTRIES until arr.length()) {
+                            put(arr.get(i))
+                        }
+                    }
+                } else {
+                    arr
+                }
+
+                prefs.edit().putString(KEY_LOG_ENTRIES, trimmed.toString()).apply()
+            }
+        }
     }
 }
