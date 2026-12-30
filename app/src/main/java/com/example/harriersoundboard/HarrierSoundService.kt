@@ -1,7 +1,6 @@
 package com.example.harriersoundboard
 
-import android.media.AudioManager
-import android.media.ToneGenerator
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.support.v4.media.MediaBrowserCompat
 import android.support.v4.media.MediaDescriptionCompat
@@ -13,20 +12,10 @@ import androidx.media.MediaBrowserServiceCompat
 class HarrierSoundService : MediaBrowserServiceCompat() {
 
     private lateinit var mediaSession: MediaSessionCompat
-    private var toneGenerator: ToneGenerator? = null
-
-    data class SoundTile(val id: String, val title: String, val subtitle: String, val tone: Int, val durationMs: Int)
-
-    private val sounds = listOf(
-        SoundTile("mission", "Mission Passed", "GTA Style Stinger", ToneGenerator.TONE_SUP_CONFIRM, 600),
-        SoundTile("launch", "Spaceship Launch", "Thruster Countdown", ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 800),
-        SoundTile("welcome", "System Online", "Cockpit Greeting", ToneGenerator.TONE_PROP_BEEP2, 400),
-        SoundTile("horn", "Custom Alert", "One-Tap Tone", ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 500)
-    )
+    private var mediaPlayer: MediaPlayer? = null
 
     override fun onCreate() {
         super.onCreate()
-        toneGenerator = ToneGenerator(AudioManager.STREAM_MUSIC, 100)
         mediaSession = MediaSessionCompat(this, "HarrierSoundService").apply {
             setCallback(sessionCallback)
             isActive = true
@@ -50,36 +39,42 @@ class HarrierSoundService : MediaBrowserServiceCompat() {
         parentId: String,
         result: Result<MutableList<MediaBrowserCompat.MediaItem>>
     ) {
-        val items = sounds.map { sound ->
-            val description = MediaDescriptionCompat.Builder()
-                .setMediaId(sound.id)
-                .setTitle(sound.title)
-                .setSubtitle(sound.subtitle)
-                .build()
-            MediaBrowserCompat.MediaItem(description, MediaBrowserCompat.MediaItem.FLAG_PLAYABLE)
-        }.toMutableList()
-
-        result.sendResult(items)
+        val description = MediaDescriptionCompat.Builder()
+            .setMediaId("mission")
+            .setTitle("Mission Passed")
+            .setSubtitle("Respect +")
+            .build()
+        val item = MediaBrowserCompat.MediaItem(description, MediaBrowserCompat.MediaItem.FLAG_PLAYABLE)
+        result.sendResult(mutableListOf(item))
     }
 
     private val sessionCallback = object : MediaSessionCompat.Callback() {
         override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) {
-            val selected = sounds.find { it.id == mediaId } ?: return
-            toneGenerator?.startTone(selected.tone, selected.durationMs)
-            mediaSession.setMetadata(
-                MediaMetadataCompat.Builder()
-                    .putString(MediaMetadataCompat.METADATA_KEY_MEDIA_ID, selected.id)
-                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, selected.title)
-                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, selected.subtitle)
-                    .build()
-            )
-            updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
+            playMissionPassed()
         }
 
         override fun onStop() {
-            toneGenerator?.stopTone()
+            mediaPlayer?.stop()
             updatePlaybackState(PlaybackStateCompat.STATE_STOPPED)
         }
+    }
+
+    private fun playMissionPassed() {
+        mediaPlayer?.release()
+        mediaPlayer = MediaPlayer.create(this, R.raw.mission_passed).apply {
+            setOnCompletionListener {
+                updatePlaybackState(PlaybackStateCompat.STATE_STOPPED)
+            }
+            start()
+        }
+        mediaSession.setMetadata(
+            MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_MEDIA_ID, "mission")
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, "Mission Passed")
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "Respect +")
+                .build()
+        )
+        updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
     }
 
     private fun updatePlaybackState(state: Int) {
@@ -91,7 +86,7 @@ class HarrierSoundService : MediaBrowserServiceCompat() {
     }
 
     override fun onDestroy() {
-        toneGenerator?.release()
+        mediaPlayer?.release()
         mediaSession.release()
         super.onDestroy()
     }
