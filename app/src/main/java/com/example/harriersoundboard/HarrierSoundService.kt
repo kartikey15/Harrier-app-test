@@ -1,8 +1,8 @@
 package com.example.harriersoundboard
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioRouting
@@ -24,16 +24,10 @@ class HarrierSoundService : MediaBrowserServiceCompat() {
     private var mediaPlayer: MediaPlayer? = null
     private var focusRequest: AudioFocusRequest? = null
     private var routingListener: AudioRouting.OnRoutingChangedListener? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val audioManager by lazy {
         getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
-
-    private val playbackAttributes: AudioAttributes = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_MEDIA)
-        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-        .build()
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (change == AudioManager.AUDIOFOCUS_LOSS ||
@@ -52,6 +46,14 @@ class HarrierSoundService : MediaBrowserServiceCompat() {
         }
         sessionToken = mediaSession.sessionToken
         updatePlaybackState(PlaybackStateCompat.STATE_STOPPED)
+        activeInstance = this
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_PLAY_ARRIVAL) {
+            mainHandler.post { playMissionPassed() }
+        }
+        return START_NOT_STICKY
     }
 
     override fun onGetRoot(
@@ -100,12 +102,13 @@ class HarrierSoundService : MediaBrowserServiceCompat() {
     }
 
     private fun playMissionPassed() {
+        stopFallback()
         stopMissionPassed(updateState = false)
         mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
 
         val focusResult = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                .setAudioAttributes(playbackAttributes)
+                .setAudioAttributes(sharedPlaybackAttributes)
                 .setOnAudioFocusChangeListener(focusChangeListener)
                 .build()
             focusRequest = request
@@ -127,7 +130,7 @@ class HarrierSoundService : MediaBrowserServiceCompat() {
 
         try {
             val player = MediaPlayer().apply {
-                setAudioAttributes(playbackAttributes)
+                setAudioAttributes(sharedPlaybackAttributes)
                 val afd = resources.openRawResourceFd(R.raw.mission_passed)
                     ?: throw IllegalStateException("mission_passed resource unavailable")
                 afd.use {
@@ -146,18 +149,13 @@ class HarrierSoundService : MediaBrowserServiceCompat() {
             mediaPlayer = player
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                val listener = AudioRouting.OnRoutingChangedListener { router ->
-                    if (mediaPlayer === player) {
-                        val label = deviceTypeName(router.routedDevice?.type)
-                        updateMetadata(durationMs, "Respect + • $label")
-                    }
-                }
+                val listener = AudioRouting.OnRoutingChangedListener { }
                 routingListener = listener
                 player.addOnRoutingChangedListener(listener, mainHandler)
             }
 
             mediaSession.isActive = true
-            updateMetadata(durationMs, "Respect + • starting")
+            updateMetadata(durationMs)
             updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
             player.start()
         } catch (e: Exception) {
@@ -192,7 +190,7 @@ class HarrierSoundService : MediaBrowserServiceCompat() {
         }
     }
 
-    private fun updateMetadata(durationMs: Long, subtitle: String) {
+    private fun updateMetadata(durationMs: Long, subtitle: String = "Respect +") {
         mediaSession.setMetadata(
             MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_MEDIA_ID, "mission")
@@ -217,19 +215,124 @@ class HarrierSoundService : MediaBrowserServiceCompat() {
         mediaSession.setPlaybackState(playbackState)
     }
 
-    private fun deviceTypeName(type: Int?): String = when (type) {
-        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "PHONE_SPK"
-        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "BT_A2DP"
-        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "BT_SCO"
-        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB"
-        AudioDeviceInfo.TYPE_REMOTE_SUBMIX -> "AA_SUBMIX"
-        null -> "NULL"
-        else -> "TYPE_$type"
-    }
-
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         stopMissionPassed(updateState = false)
         mediaSession.release()
         super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_PLAY_ARRIVAL = "com.example.harriersoundboard.ACTION_PLAY_ARRIVAL"
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        @Volatile
+        private var activeInstance: HarrierSoundService? = null
+
+        private var fallbackPlayer: MediaPlayer? = null
+        private var fallbackFocusRequest: AudioFocusRequest? = null
+        private var fallbackAudioManager: AudioManager? = null
+
+        private val sharedPlaybackAttributes: AudioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+
+        private val fallbackFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+            if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+            ) {
+                stopFallback()
+            }
+        }
+
+        fun triggerArrival(context: Context) {
+            val appContext = context.applicationContext
+            val service = activeInstance
+            if (service != null) {
+                mainHandler.post { service.playMissionPassed() }
+                return
+            }
+
+            try {
+                val started = appContext.startService(
+                    Intent(appContext, HarrierSoundService::class.java).apply {
+                        action = ACTION_PLAY_ARRIVAL
+                    }
+                )
+                if (started == null) {
+                    mainHandler.post { playFallbackWithFocus(appContext) }
+                }
+            } catch (_: Exception) {
+                mainHandler.post { playFallbackWithFocus(appContext) }
+            }
+        }
+
+        private fun playFallbackWithFocus(appContext: Context) {
+            stopFallback()
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            fallbackAudioManager = am
+
+            val focusResult = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(sharedPlaybackAttributes)
+                    .setOnAudioFocusChangeListener(fallbackFocusListener)
+                    .build()
+                fallbackFocusRequest = request
+                am.requestAudioFocus(request)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    fallbackFocusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            }
+
+            if (focusResult != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return
+
+            try {
+                val player = MediaPlayer().apply {
+                    setAudioAttributes(sharedPlaybackAttributes)
+                    val afd = appContext.resources.openRawResourceFd(R.raw.mission_passed)
+                        ?: throw IllegalStateException("mission_passed resource unavailable")
+                    afd.use {
+                        setDataSource(it.fileDescriptor, it.startOffset, it.length)
+                    }
+                    setOnCompletionListener { stopFallback() }
+                    setOnErrorListener { _, _, _ ->
+                        stopFallback()
+                        true
+                    }
+                    prepare()
+                }
+                fallbackPlayer = player
+                player.start()
+            } catch (_: Exception) {
+                stopFallback()
+            }
+        }
+
+        private fun stopFallback() {
+            fallbackPlayer?.run {
+                try {
+                    if (isPlaying) stop()
+                } catch (_: IllegalStateException) {}
+                release()
+            }
+            fallbackPlayer = null
+
+            val am = fallbackAudioManager
+            if (am != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    fallbackFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.abandonAudioFocus(fallbackFocusListener)
+                }
+            }
+            fallbackFocusRequest = null
+        }
     }
 }
